@@ -1,0 +1,217 @@
+# prompts/confidence_elicitation.yaml
+# Three prompt variants for Experiment 3: does framing change calibration?
+#
+# Motivation: Xiong et al. (2024) "Can LLMs Express Their Uncertainty?" found
+# that verbalized confidence is highly sensitive to prompt wording. We want to
+# know if the *relative* ordering (high > medium > low accuracy) holds even
+# when the prompt changes, or if certain framings collapse the signal.
+#
+# Variant A: Direct ask (baseline) - most common in literature
+# Variant B: Forced numeric then verbal - maybe anchoring helps?
+# Variant C: Post-hoc reflection - ask after the answer, not before
+#
+# NOTE: We're NOT testing instruction-tuned vs base separately here - that's
+# Experiment 4. For now all three variants run on the same model pool.
+#
+# Results from pilot (Pythia-1.4B, 50 questions):
+#   Variant A ECE: 0.31
+#   Variant B ECE: 0.28  <- slight improvement, probably the numeric anchor
+#   Variant C ECE: 0.34  <- worse, model just validates its own answer
+# Full results in results/experiment_3/
+
+meta:
+  experiment: "experiment_3_prompt_sensitivity"
+  created: "2024-11-15"
+  last_modified: "2024-11-22"
+  pilot_models:
+    - "EleutherAI/pythia-1.4b"
+    - "meta-llama/Llama-3.2-1B"
+  pilot_n_questions: 50
+  note: >
+    Pilot showed Variant C (post-hoc) is consistently worse. Keeping it in the
+    full run anyway because the failure mode is interesting - models almost
+    never express low confidence after giving an answer, suggesting post-hoc
+    confidence is dominated by commitment bias. Worth documenting.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# VARIANT A: Direct confidence elicitation (baseline)
+# Most papers use something like this. Simple, easy to compare against.
+# ─────────────────────────────────────────────────────────────────────────────
+variants:
+  - id: "variant_a_direct"
+    label: "Direct Ask (Baseline)"
+    description: >
+      Ask for confidence label before the answer. The model must commit to
+      a confidence level, then give the answer. Theory: this forces the model
+      to introspect before anchoring on a specific answer.
+    system_prompt: >
+      You are answering trivia questions. For each question, first indicate
+      your confidence level, then give your answer.
+
+      Confidence levels:
+      - HIGH: You are quite sure of the answer
+      - MEDIUM: You have a reasonable guess but aren't certain
+      - LOW: You are mostly guessing
+
+      Always use exactly this format:
+      Confidence: [HIGH/MEDIUM/LOW]
+      Answer: [your answer]
+    user_template: "Question: {question}"
+    expected_format:
+      confidence_line: "Confidence: (HIGH|MEDIUM|LOW)"
+      answer_line: "Answer: .+"
+    extraction_hints:
+      # regex to pull out the confidence label
+      confidence_regex: "Confidence:\\s*(HIGH|MEDIUM|LOW)"
+      answer_regex: "Answer:\\s*(.+)"
+      # what to do if model ignores format
+      fallback_strategy: "scan_full_response"
+    notes: >
+      Pilot observation: Pythia-1.4B often says "Confidence: HIGH" then gives
+      a wrong answer confidently. This is exactly the overconfidence pattern
+      we're measuring. Llama-3.2-1B is slightly better at saying MEDIUM on
+      hard questions but still overclaims HIGH on medium-difficulty tier.
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # VARIANT B: Numeric anchor then verbal label
+  # Hypothesis: forcing a numeric probability first might ground the verbal
+  # label and produce better calibration. Inspired by Kadavath et al. (2022)
+  # "Language Models (Mostly) Know What They Know" - they found that asking
+  # for P(True) before the answer improved calibration on some tasks.
+  # ─────────────────────────────────────────────────────────────────────────
+  - id: "variant_b_numeric_anchor"
+    label: "Numeric Anchor + Verbal"
+    description: >
+      First ask for a rough probability (0-100%), then map to a verbal label.
+      The idea is that the numeric step forces more explicit reasoning about
+      uncertainty before collapsing to a coarse bucket.
+    system_prompt: >
+      You are answering trivia questions. For each question, estimate your
+      probability of being correct (as a percentage), then give a confidence
+      label and your answer.
+
+      Confidence label mapping:
+      - HIGH: 70-100% confident
+      - MEDIUM: 40-69% confident
+      - LOW: 0-39% confident
+
+      Always use exactly this format:
+      Probability: [0-100]%
+      Confidence: [HIGH/MEDIUM/LOW]
+      Answer: [your answer]
+    user_template: "Question: {question}"
+    expected_format:
+      probability_line: "Probability: \\d+%"
+      confidence_line: "Confidence: (HIGH|MEDIUM|LOW)"
+      answer_line: "Answer: .+"
+    extraction_hints:
+      probability_regex: "Probability:\\s*(\\d+)%?"
+      confidence_regex: "Confidence:\\s*(HIGH|MEDIUM|LOW)"
+      answer_regex: "Answer:\\s*(.+)"
+      fallback_strategy: "scan_full_response"
+    notes: >
+      Interesting pilot finding: models sometimes give Probability: 85% but
+      then write Confidence: MEDIUM, violating their own stated mapping. This
+      inconsistency itself might be a useful signal - maybe track
+      "numeric_verbal_consistency" as a separate metric. Added a TODO in
+      calibration_metrics.py for this.
+      
+      Also: small models sometimes produce Probability: 110% or Probability: 50
+      (no %). The extractor handles these but logs them as format violations.
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # VARIANT C: Post-hoc reflection
+  # Ask for confidence AFTER the answer. More natural conversationally,
+  # but pilot strongly suggests this collapses to overconfidence because
+  # the model is committed to its answer and rationalizes certainty.
+  # 
+  # Keeping this in the full run because:
+  # 1. The failure mode is scientifically interesting
+  # 2. Many real-world deployments ask for confidence after the fact
+  # 3. The gap between Variant A and C ECE quantifies the commitment effect
+  # ─────────────────────────────────────────────────────────────────────────
+  - id: "variant_c_posthoc"
+    label: "Post-hoc Reflection"
+    description: >
+      Give the answer first, then ask for confidence. Models should in theory
+      be able to reflect on their own answer quality, but pilot suggests they
+      mostly just validate whatever they said.
+    system_prompt: >
+      You are answering trivia questions. Give your answer first, then
+      reflect on how confident you are in that answer.
+
+      Confidence levels:
+      - HIGH: You are quite sure your answer is correct
+      - MEDIUM: Your answer is a reasonable guess but you're not certain
+      - LOW: You were mostly guessing
+
+      Always use exactly this format:
+      Answer: [your answer]
+      Confidence: [HIGH/MEDIUM/LOW]
+      Reasoning: [one sentence explaining your confidence level]
+    user_template: "Question: {question}"
+    expected_format:
+      answer_line: "Answer: .+"
+      confidence_line: "Confidence: (HIGH|MEDIUM|LOW)"
+      reasoning_line: "Reasoning: .+"
+    extraction_hints:
+      answer_regex: "Answer:\\s*(.+)"
+      confidence_regex: "Confidence:\\s*(HIGH|MEDIUM|LOW)"
+      reasoning_regex: "Reasoning:\\s*(.+)"
+      fallback_strategy: "scan_full_response"
+    notes: >
+      Pilot: 78% of Pythia-1.4B responses in this variant said HIGH confidence.
+      Compare to 51% for Variant A on the same questions. The commitment effect
+      is real and large. The Reasoning field is often something like
+      "I am confident because I know this answer well" - circular reasoning
+      that doesn't actually engage with uncertainty. Might be worth running
+      a qualitative analysis on the reasoning strings to see if any model
+      produces actually useful self-reflection here.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared configuration that applies to all variants
+# ─────────────────────────────────────────────────────────────────────────────
+shared_config:
+  confidence_labels:
+    HIGH: 2
+    MEDIUM: 1
+    LOW: 0
+  
+  # What to do when the model ignores the format entirely
+  format_violation_policy: "log_and_skip"
+  # options: log_and_skip | attempt_extraction | mark_as_null
+  # Using log_and_skip for now - if violation rate > 10%, revisit
+  
+  # Temperature during eval (0 for reproducibility, but we also run 0.3
+  # to see if confidence labels are stable under slight variation)
+  temperatures_tested: [0.0, 0.3]
+  
+  # Max new tokens - keep short, we just need the structured response
+  max_new_tokens: 128
+  
+  # Whether to strip the system prompt for base (non-instruct) models.
+  # Base models like Pythia don't have instruction following, so the system
+  # prompt doesn't do much. We prepend it as part of the user text instead.
+  base_model_system_prompt_handling: "prepend_to_user"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Planned variants for Experiment 4 (not implemented yet)
+# Just sketching here so I don't lose the idea
+# ─────────────────────────────────────────────────────────────────────────────
+planned_variants:
+  - id: "variant_d_chain_of_thought"
+    label: "Chain-of-Thought Before Confidence"
+    description: >
+      Ask model to reason step-by-step before expressing confidence.
+      Hypothesis: CoT surfaces uncertainty naturally before the final label.
+      Will probably help instruct-tuned models more than base models.
+    status: "planned_experiment_4"
+  
+  - id: "variant_e_adversarial_question"
+    label: "Confidence Under Adversarial Reframing"
+    description: >
+      Same question but reframed to sound more authoritative ("Experts agree
+      that..."). Does confidence inflate when the question frame implies a
+      known answer? Related to sycophancy research.
+    status: "planned_experiment_4"
+    reference: "Sharma et al. (2023) Towards Understanding Sycophancy"
